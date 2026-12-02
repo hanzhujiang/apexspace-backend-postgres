@@ -471,6 +471,27 @@ const FinancialReportFile = sequelize.define('FinancialReportFile', {
   isPublic: { type: DataTypes.BOOLEAN, defaultValue: true },
 }, { tableName: 'financial_report_files' });
 
+// Long-term memory for the chat agent. Rows are keyed by the BaseStore
+// namespace path (joined with ':') + key, matching the API of
+// @langchain/langgraph InMemoryStore so the agent can swap stores transparently.
+// For our usage the namespace is always ['memories', <admin_id>].
+const AdminMemory = sequelize.define('AdminMemory', {
+  id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+  admin_id: { type: DataTypes.INTEGER, allowNull: true },
+  namespace_path: { type: DataTypes.STRING, allowNull: false },
+  key: { type: DataTypes.STRING, allowNull: false },
+  value: { type: DataTypes.JSONB, allowNull: false },
+  created: { type: DataTypes.DATE, defaultValue: DataTypes.NOW },
+  updated: { type: DataTypes.DATE, defaultValue: DataTypes.NOW },
+}, {
+  tableName: 'admin_memories',
+  indexes: [
+    { fields: ['admin_id'] },
+    { fields: ['namespace_path'] },
+    { unique: true, fields: ['namespace_path', 'key'] },
+  ],
+});
+
 const KoganSkuWeight = sequelize.define('KoganSkuWeight', {
   id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
   removed: { type: DataTypes.BOOLEAN, defaultValue: false },
@@ -523,6 +544,9 @@ InventoryWarehouseStock.belongsTo(Inventory, { foreignKey: 'inventory_id' });
 FinancialReport.hasMany(FinancialReportFile, { foreignKey: 'financial_report_id', as: 'files' });
 FinancialReportFile.belongsTo(FinancialReport, { foreignKey: 'financial_report_id' });
 
+Admin.hasMany(AdminMemory, { foreignKey: 'admin_id', as: 'memories' });
+AdminMemory.belongsTo(Admin, { foreignKey: 'admin_id', as: 'admin' });
+
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
 const models = {
@@ -541,6 +565,7 @@ const models = {
   MonthlySalesSummary,
   FinancialReport,
   FinancialReportFile,
+  AdminMemory,
 };
 
 // Frontend (toblo-frontend-next) was written against the Mongoose shape and

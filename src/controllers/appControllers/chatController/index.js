@@ -1,3 +1,4 @@
+const { randomUUID } = require('crypto');
 const { runChat } = require('./agent');
 
 const FRIENDLY_ERRORS = {
@@ -16,17 +17,34 @@ function friendlyMessage(err) {
 }
 
 async function chat(req, res) {
-  const { message, history } = req.body;
+  const { message, history, thread_id } = req.body;
 
   if (!message || typeof message !== 'string' || !message.trim()) {
     return res.status(400).json({ success: false, result: null, message: 'Message is required' });
   }
 
+  // If the client doesn't track thread_id, mint one so this reply is at least a valid
+  // (fresh) session — the client should echo it back to continue the conversation.
+  const resolvedThreadId = thread_id || randomUUID();
+  const userId = req.admin?.id;
+
   try {
-    const reply = await runChat(message.trim(), Array.isArray(history) ? history : []);
-    return res.status(200).json({ success: true, result: { reply }, message: 'Chat response generated' });
+    const reply = await runChat(message.trim(), {
+      thread_id: resolvedThreadId,
+      user_id: userId,
+      history: Array.isArray(history) ? history : undefined,
+    });
+    return res.status(200).json({
+      success: true,
+      result: { reply, thread_id: resolvedThreadId },
+      message: 'Chat response generated',
+    });
   } catch (err) {
-    return res.status(200).json({ success: true, result: { reply: friendlyMessage(err) }, message: 'Chat response generated' });
+    return res.status(200).json({
+      success: true,
+      result: { reply: friendlyMessage(err), thread_id: resolvedThreadId },
+      message: 'Chat response generated',
+    });
   }
 }
 

@@ -1,5 +1,5 @@
 const { ChatAnthropic } = require('@langchain/anthropic');
-const { createReactAgent } = require('@langchain/langgraph/prebuilt');
+const { createAgent, dynamicSystemPromptMiddleware } = require('langchain');
 const { HumanMessage, AIMessage, SystemMessage } = require('@langchain/core/messages');
 const {
   getSalesSummary,
@@ -10,6 +10,13 @@ const {
   getSkuCosts,
   getCustomers,
 } = require('./tools');
+const { SYSTEM_PROMPT, buildSystemPrompt } = require('./prompts');
+const {
+  checkpointer,
+  listMemories,
+  saveMemory,
+  recallMemory,
+} = require('./memory');
 
 const tools = [
   getSalesSummary,
@@ -19,7 +26,18 @@ const tools = [
   getPlatforms,
   getSkuCosts,
   getCustomers,
+  saveMemory,
+  recallMemory,
 ];
+
+// Inject stored long-term facts into the system prompt on every model call so the
+// agent sees them without having to call recallMemory first. runtime.configurable.user_id
+// is set by runChat for each invocation.
+const memoryPrompt = dynamicSystemPromptMiddleware(async (_state, runtime) => {
+  const userId = runtime?.configurable?.user_id;
+  const facts = userId ? await listMemories(userId) : [];
+  return buildSystemPrompt(facts);
+});
 
 let agent;
 function getAgent() {
@@ -27,44 +45,45 @@ function getAgent() {
     if (!process.env.ANTHROPIC_API_KEY) {
       throw new Error('ANTHROPIC_API_KEY is not set');
     }
-    const llm = new ChatAnthropic({
+    const model = new ChatAnthropic({
       model: 'claude-opus-4-7',
       apiKey: process.env.ANTHROPIC_API_KEY,
     });
-    agent = createReactAgent({ llm, tools });
+    agent = createAgent({
+      model,
+      tools,
+      checkpointer,
+      middleware: [memoryPrompt],
+    });
   }
   return agent;
 }
 
-const SYSTEM_PROMPT = `You are a helpful ERP sales assistant with access to live operational data (sales, inventory, products, customers, platforms, and SKU costs).
+async function runChat(message, options = {}) {
+  // Backwards-compat: controller used to pass (message, history) as a positional array.
+  const { thread_id, user_id, history } = Array.isArray(options)
+    ? { history: options }
+    : options;
 
-Tools available:
-- getSalesSummary: aggregated totals grouped by status (new, pending, won, lost, cancelled). Returns order count, quantity, revenue, cost, and gross profit. Use for pipeline overview or status breakdowns.
-- getTopSKUs: ranks SKUs by revenue, quantity, or order count. Returns SKU code, product name, orders, quantity, revenue, and cost. Optional filters: date range, platform, warehouse_location. Use for best-selling / top-performing SKU questions.
-- getInventory: current stock levels per SKU. Totals across all warehouses by default; pass a warehouse to get per-warehouse stock + on_the_way (in-transit). Supports low_stock_only. Use for stock checks and warehouse comparisons.
-- getProducts: product catalog metadata (name, package dimensions and weight, 40ft container qty, procurement price, factory). Use for product spec, shipping, or sourcing questions.
-- getPlatforms: list of sales platforms configured in Shop Settings, with fee_rate, fee_fixed, and monthly_fee. Use to answer platform/fee questions or to validate a platform name before calling getTopSKUs or getSalesSummary.
-- getSkuCosts: per-SKU cost history (date_from → date_to windows). Supports at_date for point-in-time lookup. Use for cost-trend or margin questions.
-- getCustomers: customers (clients) by name/country, with a by-country count summary built in. Use for customer counts, regional distribution, or to find a customer before cross-referencing sales.
+  const configurable = {};
+  if (thread_id) configurable.thread_id = thread_id;
+  if (user_id) configurable.user_id = String(user_id);
 
-Reasoning rules:
-- Always call the appropriate tool before answering — never guess at numbers.
-- For date ranges, convert relative terms (e.g. "last month", "June", "Q1 2025") to ISO 8601 dates before calling tools.
-- For regional questions ("sales in NSW", "customers in Sydney"), use getCustomers to find matching customers first, then report findings. Fall back to acknowledging the limitation if the data cannot be fully linked.
-- For profitability questions, combine getTopSKUs (revenue, cost) with getSkuCosts if a cost correction is needed.
-- Present results clearly. Always include the SKU code when answering SKU questions, and show currency and units explicitly.`;
+  const messages = [];
 
-async function runChat(message, history = []) {
-  const messages = [new SystemMessage(SYSTEM_PROMPT)];
-
-  for (const msg of history) {
-    if (msg.role === 'user') messages.push(new HumanMessage(msg.content));
-    else if (msg.role === 'assistant') messages.push(new AIMessage(msg.content));
+  // Only replay client-side history when there is no thread_id — with a thread_id
+  // the checkpointer already holds the conversation state.
+  if (!thread_id && Array.isArray(history)) {
+    messages.push(new SystemMessage(SYSTEM_PROMPT));
+    for (const msg of history) {
+      if (msg.role === 'user') messages.push(new HumanMessage(msg.content));
+      else if (msg.role === 'assistant') messages.push(new AIMessage(msg.content));
+    }
   }
 
   messages.push(new HumanMessage(message));
 
-  const result = await getAgent().invoke({ messages });
+  const result = await getAgent().invoke({ messages }, { configurable });
 
   const lastMessage = result.messages[result.messages.length - 1];
   return lastMessage.content;
